@@ -34,6 +34,10 @@ func WatcherKey(namespace, k8sContext string) string {
 	return namespace + "." + k8sContext
 }
 
+// maxNamespaceIndex is the exclusive upper bound for namespace indices
+// accepted by fwdip.GetIP (the namespace octet must be 0..255).
+const maxNamespaceIndex = 256
+
 // NamespaceManager manages the lifecycle of namespace watchers.
 // It supports dynamic addition and removal of namespace watchers at runtime.
 type NamespaceManager struct {
@@ -175,9 +179,18 @@ func (m *NamespaceManager) StartWatcher(ctx, namespace string, opts WatcherOpts)
 		return nil, fmt.Errorf("failed to create kubernetes client for context %s: %w", ctx, err)
 	}
 
+	// Only start watchers for namespaces that actually exist. Otherwise a
+	// mistyped or fabricated name leaks a watcher and an IP index forever.
+	if _, err := clientSet.CoreV1().Namespaces().Get(context.Background(), namespace, metav1.GetOptions{}); err != nil {
+		return nil, fmt.Errorf("namespace %s is not accessible in context %s: %w", namespace, ctx, err)
+	}
+
 	// Allocate indices for IP addressing
 	clusterN := m.getContextIndex(ctx)
 	namespaceN := m.getNamespaceIndex(key)
+	if namespaceN >= maxNamespaceIndex {
+		return nil, fmt.Errorf("cannot watch namespace %s in context %s: namespace index limit (%d) reached", namespace, ctx, maxNamespaceIndex)
+	}
 
 	// Merge selectors (watcher opts override defaults)
 	labelSelector := m.labelSelector
@@ -265,6 +278,7 @@ func (m *NamespaceManager) StopWatcher(ctx, namespace string) error {
 	// Remove from map
 	m.mu.Lock()
 	delete(m.watchers, key)
+	delete(m.namespaceIndex, key)
 	m.mu.Unlock()
 
 	return nil
@@ -387,9 +401,19 @@ func (m *NamespaceManager) getNamespaceIndex(key string) int {
 	if idx, ok := m.namespaceIndex[key]; ok {
 		return idx
 	}
-	idx := len(m.namespaceIndex)
-	m.namespaceIndex[key] = idx
-	return idx
+	used := make([]bool, maxNamespaceIndex)
+	for _, idx := range m.namespaceIndex {
+		if idx >= 0 && idx < maxNamespaceIndex {
+			used[idx] = true
+		}
+	}
+	for idx, inUse := range used {
+		if !inUse {
+			m.namespaceIndex[key] = idx
+			return idx
+		}
+	}
+	return maxNamespaceIndex
 }
 
 // removeNamespaceServices removes all services for a namespace from the registry

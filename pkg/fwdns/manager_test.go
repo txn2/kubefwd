@@ -1,6 +1,7 @@
 package fwdns
 
 import (
+	"fmt"
 	"strings"
 	"sync"
 	"testing"
@@ -602,6 +603,96 @@ func TestManager_GetNamespaceIndex(t *testing.T) {
 	idx3 := mgr.GetNamespaceIndex("ns1.ctx2")
 	if idx3 != 2 {
 		t.Errorf("Expected third namespace index 2, got %d", idx3)
+	}
+}
+
+func TestManager_GetNamespaceIndex_ReusesReleasedIndex(t *testing.T) {
+	stopCh := make(chan struct{})
+	defer close(stopCh)
+
+	mgr := NewManager(ManagerConfig{GlobalStopCh: stopCh})
+	mgr.namespaceIndex["ns1.ctx"] = 0
+	mgr.namespaceIndex["ns2.ctx"] = 1
+	delete(mgr.namespaceIndex, "ns1.ctx")
+
+	if idx := mgr.GetNamespaceIndex("ns3.ctx"); idx != 0 {
+		t.Errorf("Expected released index 0 to be reused, got %d", idx)
+	}
+}
+
+func TestManager_StartWatcher_RejectsMissingNamespace(t *testing.T) {
+	stopCh := make(chan struct{})
+	defer close(stopCh)
+
+	mgr := NewManager(ManagerConfig{GlobalStopCh: stopCh})
+	mgr.SetClientSet("ctx", fake.NewClientset())
+
+	if _, err := mgr.StartWatcher("ctx", "missing", WatcherOpts{}); err == nil {
+		t.Fatal("Expected an error for a namespace that does not exist")
+	}
+
+	mgr.mu.RLock()
+	defer mgr.mu.RUnlock()
+	if len(mgr.watchers) != 0 {
+		t.Errorf("Expected no watcher to be stored, got %d", len(mgr.watchers))
+	}
+	if len(mgr.namespaceIndex) != 0 {
+		t.Errorf("Expected no IP index to be allocated, got %d", len(mgr.namespaceIndex))
+	}
+}
+
+func TestManager_StartWatcher_RejectsIndexExhaustion(t *testing.T) {
+	initRegistryOnce()
+	stopCh := make(chan struct{})
+	defer close(stopCh)
+
+	mgr := NewManager(ManagerConfig{GlobalStopCh: stopCh})
+	fakeClient := fake.NewClientset(&v1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "full"}})
+	mgr.SetClientSet("ctx", fakeClient)
+	for i := range maxNamespaceIndex {
+		mgr.namespaceIndex[WatcherKey(fmt.Sprintf("ns-%d", i), "ctx")] = i
+	}
+
+	if _, err := mgr.StartWatcher("ctx", "full", WatcherOpts{}); err == nil {
+		t.Fatal("Expected an error when all namespace indices are in use")
+	}
+}
+
+func TestManager_StartWatcher_StopReleasesNamespaceIndex(t *testing.T) {
+	initRegistryOnce()
+	stopCh := make(chan struct{})
+	defer close(stopCh)
+
+	mgr := NewManager(ManagerConfig{GlobalStopCh: stopCh})
+	fakeClient := fake.NewClientset(&v1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "default"}})
+	mgr.SetClientSet("ctx", fakeClient)
+
+	if _, err := mgr.StartWatcher("ctx", "default", WatcherOpts{}); err != nil {
+		t.Fatalf("StartWatcher failed: %v", err)
+	}
+	if idx, ok := mgr.namespaceIndex["default.ctx"]; !ok || idx != 0 {
+		t.Fatalf("namespace index = %v, expected 0", idx)
+	}
+	if err := mgr.StopWatcher("ctx", "default"); err != nil {
+		t.Fatalf("StopWatcher failed: %v", err)
+	}
+
+	mgr.mu.RLock()
+	defer mgr.mu.RUnlock()
+	if _, ok := mgr.namespaceIndex["default.ctx"]; ok {
+		t.Error("Expected namespace index to be released when watcher stops")
+	}
+}
+
+func TestManager_StartWatcher_RejectsInvalidNamespace(t *testing.T) {
+	stopCh := make(chan struct{})
+	defer close(stopCh)
+
+	mgr := NewManager(ManagerConfig{GlobalStopCh: stopCh})
+	mgr.SetClientSet("ctx", fake.NewClientset())
+
+	if _, err := mgr.StartWatcher("ctx", "", WatcherOpts{}); err == nil {
+		t.Fatal("Expected an error for an empty namespace name")
 	}
 }
 
