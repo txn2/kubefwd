@@ -2418,3 +2418,66 @@ func TestRemoveOwnForward_KeepsReplacement(t *testing.T) {
 		t.Error("Expected a forward's exit to remove its own entry")
 	}
 }
+
+// newRemovedServiceFixture returns a service with one running pod, whose
+// debounced sync is kept in the returned debouncer instead of running.
+func newRemovedServiceFixture(t *testing.T) (*ServiceFWD, *mockDebouncer) {
+	t.Helper()
+	t.Cleanup(setupMockInterface())
+	restClient, cleanup := setupMockRESTClient()
+	t.Cleanup(cleanup)
+
+	labels := map[string]string{"app": "test"}
+	hosts, err := txeh.NewHosts(&txeh.HostsConfig{RawText: new(string)})
+	if err != nil {
+		t.Fatalf("Failed to create hosts: %v", err)
+	}
+	debouncer := &mockDebouncer{}
+	return &ServiceFWD{
+		ClientSet:            fake.NewClientset(createTestPod("test-pod", "default", v1.PodRunning, labels)),
+		RESTClient:           restClient,
+		Svc:                  createTestService("test-svc", "default", []v1.ServicePort{{Port: 80, TargetPort: intstr.FromInt32(8080)}}, false),
+		PodLabelSelector:     "app=test",
+		Namespace:            "default",
+		Context:              "test-context",
+		PortForwards:         make(map[string]*fwdport.PortForwardOpts),
+		NamespaceServiceLock: &sync.Mutex{},
+		Hostfile:             &fwdport.HostFileWithLock{Hosts: hosts},
+		SyncDebouncer:        debouncer.debounce,
+		LastSyncedAt:         time.Now(),
+		DoneChannel:          make(chan struct{}),
+	}, debouncer
+}
+
+// TestSyncPodForwards_SkipsRemovedService tests that a sync which was still
+// debounced when its service was removed does not look for pods to forward.
+func TestSyncPodForwards_SkipsRemovedService(t *testing.T) {
+	svcFwd, debouncer := newRemovedServiceFixture(t)
+	clientset, ok := svcFwd.ClientSet.(*fake.Clientset)
+	if !ok {
+		t.Fatal("Expected a fake clientset")
+	}
+
+	svcFwd.SyncPodForwards(false)
+	close(svcFwd.DoneChannel)
+	debouncer.lastFunc()
+
+	if actions := clientset.Actions(); len(actions) != 0 {
+		t.Errorf("Expected no API calls for a removed service, got %v", actions)
+	}
+}
+
+// TestAddServicePod_RefusesRemovedService tests that a forward started by a
+// sync that was already running when the service was removed is not registered:
+// the removal has listed the forwards to stop, so nothing would stop it.
+func TestAddServicePod_RefusesRemovedService(t *testing.T) {
+	svcFwd, _ := newRemovedServiceFixture(t)
+	close(svcFwd.DoneChannel)
+
+	if svcFwd.AddServicePod(&fwdport.PortForwardOpts{Service: "test-svc", PodName: "test-pod", LocalPort: "80"}) {
+		t.Error("AddServicePod should refuse a forward for a removed service")
+	}
+	if names := svcFwd.ListServicePodNames(); len(names) != 0 {
+		t.Errorf("Expected no registered forwards, got %v", names)
+	}
+}

@@ -6,6 +6,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/sirupsen/logrus"
+	logtest "github.com/sirupsen/logrus/hooks/test"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -3006,5 +3008,41 @@ func TestConvertEventsToK8sEvents(t *testing.T) {
 	}
 	if result[0].ObjectName != "test-pod" {
 		t.Errorf("Expected ObjectName 'test-pod', got %s", result[0].ObjectName)
+	}
+}
+
+// TestEventStreamerAdapter_CancelUnsubscribes tests that a canceled subscriber
+// is removed from the bus, which would otherwise keep sending to its closed channel.
+func TestEventStreamerAdapter_CancelUnsubscribes(t *testing.T) {
+	subscribe := map[string]func(*EventStreamerAdapter) (<-chan events.Event, func()){
+		"all events": (*EventStreamerAdapter).Subscribe,
+		"one type": func(a *EventStreamerAdapter) (<-chan events.Event, func()) {
+			return a.SubscribeType(events.PodAdded)
+		},
+	}
+	for name, sub := range subscribe {
+		t.Run(name, func(t *testing.T) {
+			hook := logtest.NewGlobal()
+			defer logrus.StandardLogger().ReplaceHooks(make(logrus.LevelHooks))
+
+			bus := events.NewBus(10)
+			bus.Start()
+			adapter := NewEventStreamerAdapter(func() *events.Bus { return bus })
+
+			_, cancel := sub(adapter)
+			cancel()
+			live, cancelLive := sub(adapter)
+			defer cancelLive()
+
+			bus.Publish(events.NewPodEvent(events.PodAdded, "svc", "ns", "ctx", "pod", "svc.ns.ctx"))
+			bus.Stop() // waits for the event to be handled
+
+			if len(live) != 1 {
+				t.Errorf("Expected the remaining subscriber to get 1 event, got %d", len(live))
+			}
+			for _, entry := range hook.AllEntries() {
+				t.Errorf("Unexpected log entry: %s", entry.Message)
+			}
+		})
 	}
 }

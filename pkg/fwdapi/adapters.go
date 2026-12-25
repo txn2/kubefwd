@@ -219,7 +219,7 @@ func (a *EventStreamerAdapter) Subscribe() (<-chan events.Event, func()) {
 	ch := make(chan events.Event, 100)
 
 	// Subscribe to all events from the bus
-	bus.SubscribeAll(func(e events.Event) {
+	unsubscribe := bus.SubscribeAll(func(e events.Event) {
 		select {
 		case ch <- e:
 		default:
@@ -232,6 +232,8 @@ func (a *EventStreamerAdapter) Subscribe() (<-chan events.Event, func()) {
 		a.mu.Lock()
 		delete(a.subscribers, ch)
 		a.mu.Unlock()
+		// The bus must stop calling the handler before its channel closes.
+		unsubscribe()
 		close(ch)
 	}
 	a.subscribers[ch] = cancel
@@ -252,7 +254,7 @@ func (a *EventStreamerAdapter) SubscribeType(eventType events.EventType) (<-chan
 	ch := make(chan events.Event, 100)
 
 	// Subscribe to specific event type
-	bus.Subscribe(eventType, func(e events.Event) {
+	unsubscribe := bus.Subscribe(eventType, func(e events.Event) {
 		select {
 		case ch <- e:
 		default:
@@ -265,6 +267,8 @@ func (a *EventStreamerAdapter) SubscribeType(eventType events.EventType) (<-chan
 		a.mu.Lock()
 		delete(a.subscribers, ch)
 		a.mu.Unlock()
+		// The bus must stop calling the handler before its channel closes.
+		unsubscribe()
 		close(ch)
 	}
 	a.subscribers[ch] = cancel

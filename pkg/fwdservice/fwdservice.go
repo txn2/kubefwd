@@ -167,6 +167,17 @@ func (svcFwd *ServiceFWD) String() string {
 	return svcFwd.Svc.Name + "." + svcFwd.Namespace + "." + svcFwd.Context
 }
 
+// isRemoved reports whether the service was removed from the registry, which
+// closes DoneChannel before it stops the registered forwards.
+func (svcFwd *ServiceFWD) isRemoved() bool {
+	select {
+	case <-svcFwd.DoneChannel:
+		return true
+	default:
+		return false
+	}
+}
+
 // scheduleReconnect schedules a reconnection attempt with exponential backoff.
 // This is triggered by --auto-reconnect flag or user pressing 'r' in TUI when connections fail.
 // Note: This complements (not replaces) the informer-based pod lifecycle handling from PR #296,
@@ -540,6 +551,12 @@ func (svcFwd *ServiceFWD) doSyncPods(force bool) {
 	svcFwd.syncMu.Lock()
 	defer svcFwd.syncMu.Unlock()
 
+	// A debounced sync, retry or pod event can arrive after the removal.
+	if svcFwd.isRemoved() {
+		log.Debugf("Service %s was removed, skipping sync", svcFwd)
+		return
+	}
+
 	if !svcFwd.noPodsLogged {
 		log.Infof("SyncPodForwards starting for service %s (force=%v, currentForwards=%d)", svcFwd, force, len(svcFwd.getForwardInfos()))
 	}
@@ -735,9 +752,9 @@ func (svcFwd *ServiceFWD) LoopPodsToForward(pods []v1.Pod, includePodNameInHost 
 			// Fire and forget. The stopping is done in the service.Shutdown() method.
 			go func() {
 				// AddServicePod returns false if this forward was already registered
-				// (race condition with another goroutine). Exit early to prevent duplicates.
+				// (race condition with another goroutine) or the service was removed.
 				if !svcFwd.AddServicePod(pfo) {
-					log.Debugf("Forward already registered for %s.%s.%s, skipping duplicate", pfo.Service, pfo.PodName, pfo.LocalPort)
+					log.Debugf("Forward already registered or service removed for %s.%s.%s, skipping", pfo.Service, pfo.PodName, pfo.LocalPort)
 					return
 				}
 
@@ -802,13 +819,16 @@ func (svcFwd *ServiceFWD) removeOwnForward(pfo *fwdport.PortForwardOpts) {
 }
 
 // AddServicePod registers a port forward in the service's map and emits a TUI event.
-// Returns true if this is a new forward, false if it was already registered (duplicate).
+// Returns true if this is a new forward, false if it was already registered (duplicate)
+// or the service was removed. The removal closes DoneChannel before it lists the
+// forwards to stop, and both take NamespaceServiceLock, so a forward is either
+// listed there or refused here.
 // Callers should check the return value and avoid starting duplicate port forwards.
 func (svcFwd *ServiceFWD) AddServicePod(pfo *fwdport.PortForwardOpts) bool {
 	svcFwd.NamespaceServiceLock.Lock()
 	ServicePod := pfo.Service + "." + pfo.PodName + "." + pfo.LocalPort
 	isNew := false
-	if _, found := svcFwd.PortForwards[ServicePod]; !found {
+	if _, found := svcFwd.PortForwards[ServicePod]; !found && !svcFwd.isRemoved() {
 		svcFwd.PortForwards[ServicePod] = pfo
 		isNew = true
 	}
