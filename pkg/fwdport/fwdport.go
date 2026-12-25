@@ -502,7 +502,8 @@ func (pfo *PortForwardOpts) PortForward() error {
 		address = []string{"localhost"}
 	}
 
-	fw, err := portforward.NewOnAddressesForStreaming(finalDialer, address, fwdPorts, pfStopChannel, make(chan struct{}), &p, &p)
+	readyChannel := make(chan struct{}) // closed by ForwardPorts once the local ports are listening
+	fw, err := portforward.NewOnAddressesForStreaming(finalDialer, address, fwdPorts, pfStopChannel, readyChannel, &p, &p)
 	if err != nil {
 		// Emit status change event for TUI
 		if fwdtui.EventsEnabled() {
@@ -541,10 +542,18 @@ func (pfo *PortForwardOpts) PortForward() error {
 		fwdtui.Emit(event)
 	}
 
-	// Reset reconnect backoff now that connection is successfully established.
-	// This is the correct place to reset - after ForwardPorts setup completes,
-	// not when pods are merely discovered.
-	pfo.ServiceFwd.ResetReconnectBackoff()
+	// Reset the reconnect backoff only once the local ports are listening.
+	// ForwardPorts can still fail before that, for example when a port is in
+	// use, and those failures must keep backing off.
+	forwardDone := make(chan struct{})
+	defer close(forwardDone)
+	go func() {
+		select {
+		case <-readyChannel:
+			pfo.ServiceFwd.ResetReconnectBackoff()
+		case <-forwardDone:
+		}
+	}()
 
 	// Blocking call
 	if err = fw.ForwardPorts(); err != nil {

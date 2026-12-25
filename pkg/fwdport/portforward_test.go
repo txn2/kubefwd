@@ -2,7 +2,12 @@ package fwdport
 
 import (
 	"context"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"strconv"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -10,9 +15,17 @@ import (
 	v1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/httpstream"
+	"k8s.io/apimachinery/pkg/util/httpstream/spdy"
 	"k8s.io/apimachinery/pkg/watch"
 	"k8s.io/client-go/kubernetes/fake"
+	"k8s.io/client-go/kubernetes/scheme"
+	restclient "k8s.io/client-go/rest"
 	k8stesting "k8s.io/client-go/testing"
+	"k8s.io/client-go/tools/portforward"
+
+	"github.com/txn2/kubefwd/pkg/fwdnet"
+	"github.com/txn2/kubefwd/pkg/fwdpub"
 )
 
 // TestWaitUntilPodRunning_AlreadyRunning tests that a pod already running returns immediately
@@ -782,5 +795,122 @@ func TestWaitUntilPodRunning_ChannelClose(t *testing.T) {
 	// Should return nil when canceled
 	if returnedPod != nil {
 		t.Error("Expected nil pod when context canceled")
+	}
+}
+
+// backoffRecorder is a ServiceFWD that counts backoff resets.
+type backoffRecorder struct{ resets atomic.Int32 }
+
+func (*backoffRecorder) String() string           { return "svc.default.ctx" }
+func (*backoffRecorder) SyncPodForwards(bool)     {}
+func (r *backoffRecorder) ResetReconnectBackoff() { r.resets.Add(1) }
+
+// newForwardFixture returns a forward to localPort whose API server accepts the
+// port-forward connection, so only the local listener can fail.
+func newForwardFixture(t *testing.T, localPort int) (*PortForwardOpts, *backoffRecorder) {
+	t.Helper()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if _, err := httpstream.Handshake(r, w, []string{portforward.PortForwardProtocolV1Name}); err != nil {
+			return
+		}
+		conn := spdy.NewResponseUpgrader().UpgradeResponse(w, r, func(httpstream.Stream, <-chan struct{}) error { return nil })
+		if conn != nil {
+			<-conn.CloseChan()
+		}
+	}))
+	t.Cleanup(server.Close)
+
+	config := restclient.Config{
+		Host: server.URL,
+		ContentConfig: restclient.ContentConfig{
+			GroupVersion:         &v1.SchemeGroupVersion,
+			NegotiatedSerializer: scheme.Codecs.WithoutConversion(),
+		},
+	}
+	restClient, err := restclient.RESTClientFor(&config)
+	if err != nil {
+		t.Fatalf("Failed to create REST client: %v", err)
+	}
+
+	// Stopping a forward removes its interface alias; keep that off the real one.
+	fwdnet.SetManager(fwdnet.NewMockInterfaceManager())
+	t.Cleanup(fwdnet.ResetManager)
+
+	hostFile, _, cleanup := createTempHostsFile(t)
+	t.Cleanup(cleanup)
+	t.Cleanup(ResetGlobalPodInformer)
+
+	recorder := &backoffRecorder{}
+	pod := &v1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "pod", Namespace: "default", UID: types.UID("backoff-test")},
+		Status:     v1.PodStatus{Phase: v1.PodRunning},
+	}
+	return &PortForwardOpts{
+		Out:            &fwdpub.Publisher{PublisherName: "test"},
+		Config:         config,
+		ClientSet:      fake.NewClientset(pod),
+		RESTClient:     restClient,
+		Context:        "ctx",
+		Namespace:      "default",
+		Service:        "svc",
+		ServiceFwd:     recorder,
+		PodName:        "pod",
+		PodPort:        "8080",
+		LocalIP:        net.ParseIP("127.0.0.1"),
+		LocalPort:      strconv.Itoa(localPort),
+		HostFile:       hostFile,
+		ManualStopChan: make(chan struct{}),
+		DoneChan:       make(chan struct{}),
+	}, recorder
+}
+
+// TestPortForward_KeepsBackoffWhenPortInUse tests that a forward which cannot
+// open its local port does not reset the backoff, so its retries slow down.
+func TestPortForward_KeepsBackoffWhenPortInUse(t *testing.T) {
+	listener, err := (&net.ListenConfig{}).Listen(context.Background(), "tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("Failed to occupy a port: %v", err)
+	}
+	defer func() { _ = listener.Close() }()
+	addr, ok := listener.Addr().(*net.TCPAddr)
+	if !ok {
+		t.Fatalf("Unexpected listener address %v", listener.Addr())
+	}
+	pfo, recorder := newForwardFixture(t, addr.Port)
+
+	if err := pfo.PortForward(); err == nil {
+		t.Fatal("Expected an error for a port that is in use")
+	}
+	// The reset runs in its own goroutine; give a wrong one time to show.
+	time.Sleep(50 * time.Millisecond)
+	if got := recorder.resets.Load(); got != 0 {
+		t.Errorf("Expected no backoff reset, got %d", got)
+	}
+}
+
+// TestPortForward_ResetsBackoffWhenListening tests that the backoff is reset
+// once the local port is open, while the forward is still running.
+func TestPortForward_ResetsBackoffWhenListening(t *testing.T) {
+	pfo, recorder := newForwardFixture(t, 0)
+
+	result := make(chan error, 1)
+	go func() { result <- pfo.PortForward() }()
+
+	deadline := time.Now().Add(5 * time.Second)
+	for recorder.resets.Load() == 0 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if got := recorder.resets.Load(); got != 1 {
+		t.Errorf("Expected 1 backoff reset, got %d", got)
+	}
+
+	pfo.Stop()
+	select {
+	case err := <-result:
+		if err != nil {
+			t.Errorf("Expected a clean stop, got: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("PortForward did not return after Stop")
 	}
 }
